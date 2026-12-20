@@ -28,5 +28,38 @@ Uses the official Polar BLE SDK (`5.5.0`):
 3. Confirm installation on the Karoo.
 
 ### Karoo 2 / ADB
-```bash
+~~~bash
 adb install -r karoo-dfa-a1-v1.0.0.apk
+~~~
+
+## Setup on Karoo
+
+### 1. Configure the App
+1. Open **Karoo DFA a1** from the Karoo app drawer and grant Bluetooth permissions.
+2. Leave the Polar BLE ID empty for **Auto-Scan** (or enter your strap's 8-character Polar ID for direct connect).
+
+### 2. Pair the Sensor via **Extension** (Important)
+When adding the heart rate sensor in the Karoo **Sensors** menu, **select the Extension sensor instead of pairing the Polar strap directly via BLE or ANT+**:
+
+1. **Remove or disable** any existing direct **BLE** (and ideally **ANT+**) pairing for your Polar H10/H9 in the Karoo **Sensors** menu.
+   - *Why?* If the Karoo connects directly via BLE, it occupies the strap's BLE channel and blocks this extension (especially on Polar H9, or on Polar H10 if Dual-BLE is disabled in Polar Beat). Pairing via ANT+ at the same time creates duplicate HR sensors.
+2. In the Karoo **Sensors** menu, tap **Add Sensor**, choose **Extension** (not **BLE** and not **ANT+**), and pair **Polar H10/H9 (DFA a1)**.
+   - The extension keeps the sole BLE connection to the Polar strap and forwards standard heart rate seamlessly to all Karoo fields and recordings.
+
+### 3. Add Data Fields
+Add `DFA a1`, `Resp Rate`, and/or `HRV Info` to your ride profile.
+
+## Building from Source
+
+Requires JDK 17, Android SDK 34, and `io.hammerhead:karoo-ext:1.1.8` (either installed in local Maven `~/.m2` or via GitHub Packages using `GITHUB_ACTOR` / `GITHUB_TOKEN`):
+
+~~~bash
+./gradlew assembleDebug
+~~~
+
+For signed releases, set `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, and `RELEASE_KEY_PASSWORD` and run `./gradlew assembleRelease`.
+
+## Disclaimer & Licenses
+
+- For training and informational purposes only — **not a medical device**.
+- Licensed under the MIT License. Uses the [Polar BLE SDK](https://github.com/polarofficial/polar-ble-sdk) and [Hammerhead karoo-ext](https://github.com/hammerheadnav/karoo-ext).
