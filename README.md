@@ -1,10 +1,10 @@
 # Karoo DFA a1
 
 Open-source Hammerhead Karoo extension for live **DFA alpha 1**, **respiration rate (HRV-RSA)**, and **1 Hz FIT developer field recording** directly on your head unit — completely offline, with no account or subscription required.
-
+<img align="right" src="images/00_Main.png" alt="Karoo DFA a1" width="210" />
 
 ## Features
-<img align="right" src="images/00_Main.png" alt="Karoo DFA a1" width="210" />
+
 
 - **Live Karoo Data Fields:**
   - `DFA a1`: Real-time Detrended Fluctuation Analysis alpha 1 (2-minute sliding RR window, 20% median artifact filter, box sizes 4..16; flags >5% artifacts with `!`).
