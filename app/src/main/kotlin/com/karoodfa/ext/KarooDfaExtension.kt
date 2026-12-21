@@ -123,6 +123,7 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
     lateinit var karooSystem: KarooSystemService
     val hrv = HRVProcessor()
     var polar: PolarConnector? = null
+    @Volatile private var sensorEmitter: Emitter<DeviceEvent>? = null
 
     @Volatile var currentRideState: RideState = RideState.Idle
     @Volatile var fitActive: Boolean = false
@@ -152,8 +153,50 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
         )
     }
 
+    private fun mapBatteryStatus(pct: Int): BatteryStatus = when {
+        pct < 0 -> BatteryStatus.GOOD
+        pct >= 50 -> BatteryStatus.GOOD
+        pct >= 25 -> BatteryStatus.OK
+        pct >= 10 -> BatteryStatus.LOW
+        else -> BatteryStatus.CRITICAL
+    }
+
+    private fun wirePolarCallbacks(p: PolarConnector) {
+        p.onHRUpdate = { hr ->
+            sensorEmitter?.onNext(
+                OnDataPoint(
+                    DataPoint(
+                        DataType.Source.HEART_RATE,
+                        mapOf(DataType.Field.HEART_RATE to hr.toDouble()),
+                        POLAR_HR_DEVICE_UID,
+                    )
+                )
+            )
+        }
+        p.onConnected = {
+            sensorEmitter?.let { em ->
+                em.onNext(OnConnectionStatus(ConnectionStatus.CONNECTED))
+                em.onNext(OnBatteryStatus(mapBatteryStatus(p.h10Battery)))
+                em.onNext(OnManufacturerInfo(ManufacturerInfo("Polar", "H10/H9", "Karoo DFA a1")))
+            }
+        }
+        p.onDisconnected = {
+            sensorEmitter?.onNext(OnConnectionStatus(ConnectionStatus.DISCONNECTED))
+        }
+        p.onBatteryUpdate = { level ->
+            sensorEmitter?.onNext(OnBatteryStatus(mapBatteryStatus(level)))
+        }
+    }
+
     @Synchronized
     fun ensurePolarConnected(forceReconnect: Boolean = false) {
+        if (!SettingsActivity.hasBlePermissions(this)) {
+            if (polar != null) {
+                runCatching { polar?.disconnect() }
+                polar = null
+            }
+            return
+        }
         val prefs = getSharedPreferences(SettingsActivity.PREFS_NAME, Context.MODE_PRIVATE)
         val savedId = prefs.getString(SettingsActivity.KEY_POLAR_ID, SettingsActivity.DEFAULT_POLAR_ID)
             ?: SettingsActivity.DEFAULT_POLAR_ID
@@ -163,7 +206,12 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
             polar = null
         }
         if (polar == null) {
-            polar = PolarConnector(this, hrv)
+            val newPolar = PolarConnector(this, hrv)
+            wirePolarCallbacks(newPolar)
+            polar = newPolar
+            newPolar.connect(savedId.ifBlank { null })
+        } else if (polar?.needsReconnect() == true) {
+            DiagLogger.i("EXT", "ensurePolarConnected: retrying failed PolarConnector id='$savedId'")
             polar?.connect(savedId.ifBlank { null })
         }
     }
@@ -184,56 +232,28 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
         emitter.setCancellable { job.cancel() }
     }
 
-    private fun mapBatteryStatus(pct: Int): BatteryStatus = when {
-        pct < 0 -> BatteryStatus.GOOD
-        pct >= 50 -> BatteryStatus.GOOD
-        pct >= 25 -> BatteryStatus.OK
-        pct >= 10 -> BatteryStatus.LOW
-        else -> BatteryStatus.CRITICAL
-    }
-
     override fun connectDevice(uid: String, emitter: Emitter<DeviceEvent>) {
         if (uid != POLAR_HR_DEVICE_UID) return
         DiagLogger.i("EXT", "KAROO_SENSOR connectDevice($uid) bound (polarConnected=${polar?.isConnected})")
+        sensorEmitter = emitter
         emitter.onNext(OnConnectionStatus(ConnectionStatus.SEARCHING))
         ensurePolarConnected()
 
         val p = polar
-        p?.onHRUpdate = { hr ->
-            emitter.onNext(
-                OnDataPoint(
-                    DataPoint(
-                        DataType.Source.HEART_RATE,
-                        mapOf(DataType.Field.HEART_RATE to hr.toDouble()),
-                        POLAR_HR_DEVICE_UID,
-                    )
-                )
-            )
-        }
-        p?.onConnected = {
-            emitter.onNext(OnConnectionStatus(ConnectionStatus.CONNECTED))
-            emitter.onNext(OnBatteryStatus(mapBatteryStatus(p.h10Battery)))
-            emitter.onNext(OnManufacturerInfo(ManufacturerInfo("Polar", "H10/H9", "Karoo DFA a1")))
-        }
-        p?.onDisconnected = {
-            emitter.onNext(OnConnectionStatus(ConnectionStatus.DISCONNECTED))
-        }
-        p?.onBatteryUpdate = { level ->
-            emitter.onNext(OnBatteryStatus(mapBatteryStatus(level)))
-        }
-
-        if (p?.isConnected == true) {
-            emitter.onNext(OnConnectionStatus(ConnectionStatus.CONNECTED))
-            emitter.onNext(OnBatteryStatus(mapBatteryStatus(p.h10Battery)))
-            emitter.onNext(OnManufacturerInfo(ManufacturerInfo("Polar", "H10/H9", "Karoo DFA a1")))
+        if (p != null) {
+            wirePolarCallbacks(p)
+            if (p.isConnected) {
+                emitter.onNext(OnConnectionStatus(ConnectionStatus.CONNECTED))
+                emitter.onNext(OnBatteryStatus(mapBatteryStatus(p.h10Battery)))
+                emitter.onNext(OnManufacturerInfo(ManufacturerInfo("Polar", "H10/H9", "Karoo DFA a1")))
+            }
         }
 
         emitter.setCancellable {
             DiagLogger.w("EXT", "KAROO_SENSOR connectDevice($uid) unbound by Karoo")
-            p?.onHRUpdate = null
-            p?.onConnected = null
-            p?.onDisconnected = null
-            p?.onBatteryUpdate = null
+            if (sensorEmitter === emitter) {
+                sensorEmitter = null
+            }
         }
     }
 
@@ -416,9 +436,19 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
             }
         }
 
+        if (SettingsActivity.hasBlePermissions(this)) {
+            ensurePolarConnected()
+        }
+
         serviceScope.launch {
             while (isActive) {
-                runCatching { polar?.checkWatchdog() }
+                runCatching {
+                    if (polar == null && SettingsActivity.hasBlePermissions(this@KarooDfaExtension)) {
+                        ensurePolarConnected()
+                    } else {
+                        polar?.checkWatchdog()
+                    }
+                }
                 delay(2000L)
             }
         }

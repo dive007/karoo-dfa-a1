@@ -85,6 +85,14 @@ object DiagLogger {
     fun w(component: String, msg: String) = log("W", component, msg)
     fun e(component: String, msg: String) = log("E", component, msg)
 
+    fun clearWarnIfContains(vararg needles: String) {
+        synchronized(lock) {
+            if (needles.any { lastWarnOrError.contains(it, ignoreCase = true) }) {
+                lastWarnOrError = "None"
+            }
+        }
+    }
+
     fun logSizeKb(): Double {
         synchronized(lock) {
             val f = currentFile() ?: return 0.0

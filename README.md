@@ -29,7 +29,7 @@ Uses the official Polar BLE SDK (`5.5.0`):
 
 ### Karoo 2 / ADB
 ~~~bash
-adb install -r karoo-dfa-a1-v1.0.0.apk
+adb install -r karoo-dfa-a1-v1.0.1.apk
 ~~~
 
 ## Setup on Karoo

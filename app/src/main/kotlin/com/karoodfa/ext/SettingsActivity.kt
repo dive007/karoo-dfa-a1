@@ -31,7 +31,16 @@ class SettingsActivity : Activity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
             } else {
-                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            }
+
+        fun hasBlePermissions(context: Context): Boolean =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            } else {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
             }
     }
 
@@ -44,6 +53,7 @@ class SettingsActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         DiagLogger.init(this)
+        runCatching { startService(Intent(this, KarooDfaExtension::class.java)) }
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val currentId = prefs.getString(KEY_POLAR_ID, DEFAULT_POLAR_ID) ?: DEFAULT_POLAR_ID
@@ -106,8 +116,13 @@ class SettingsActivity : Activity() {
             setOnClickListener {
                 val id = h10Input.text.toString().trim().uppercase()
                 prefs.edit().putString(KEY_POLAR_ID, id).apply()
-                KarooDfaExtension.instance?.ensurePolarConnected(forceReconnect = true)
-                statusLine.text = "Saved & reconnecting: ${id.ifEmpty { "Auto-Scan" }}"
+                if (hasAllPermissions()) {
+                    kickExtensionConnect(forceReconnect = true)
+                    statusLine.text = "Saved & reconnecting: ${id.ifEmpty { "Auto-Scan" }}"
+                } else {
+                    ensurePermissions()
+                    statusLine.text = "Saved (${id.ifEmpty { "Auto-Scan" }}) - please allow Bluetooth permission."
+                }
             }
         }
         val resetBtn = Button(this).apply {
@@ -144,6 +159,17 @@ class SettingsActivity : Activity() {
         startLiveRefresh()
     }
 
+    private fun kickExtensionConnect(forceReconnect: Boolean = false) {
+        if (!hasAllPermissions()) return
+        DiagLogger.clearWarnIfContains("BLUETOOTH_SCAN", "BLUETOOTH_CONNECT", "BleStartScanError")
+        val ext = KarooDfaExtension.instance
+        if (ext != null) {
+            ext.ensurePolarConnected(forceReconnect = forceReconnect)
+        } else {
+            runCatching { startService(Intent(this, KarooDfaExtension::class.java)) }
+        }
+    }
+
     private fun startLiveRefresh() {
         uiScope.launch {
             while (isActive) {
@@ -156,7 +182,12 @@ class SettingsActivity : Activity() {
                 val rmssd = if (hrv != null && hrv.rmssd > 0) String.format(Locale.US, "%.0f ms", hrv.rmssd) else "--"
                 val hr = polar?.lastHr ?: 0
                 val bat = if ((polar?.h10Battery ?: -1) >= 0) "${polar?.h10Battery} %" else "--"
-                val st = polar?.lastStatus ?: "Extension inactive (pair sensor in Karoo)"
+                val st = when {
+                    !hasAllPermissions() -> "Bluetooth permission required - tap Allow"
+                    polar != null -> polar.lastStatus
+                    ext != null -> "Starting BLE scanner..."
+                    else -> "Starting extension service..."
+                }
                 val fitInfo = if (ext?.fitActive == true) "active (${ext.fitRecordsWritten} s)" else "ready"
                 val logKb = String.format(Locale.US, "%.1f KB", DiagLogger.logSizeKb())
 
@@ -177,6 +208,7 @@ class SettingsActivity : Activity() {
     override fun onResume() {
         super.onResume()
         updatePermBanner()
+        kickExtensionConnect(forceReconnect = false)
     }
 
     override fun onDestroy() {
@@ -184,12 +216,13 @@ class SettingsActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun hasAllPermissions(): Boolean =
-        requiredPermissions().all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+    private fun hasAllPermissions(): Boolean = hasBlePermissions(this)
 
     private fun ensurePermissions() {
         if (!hasAllPermissions()) {
             ActivityCompat.requestPermissions(this, requiredPermissions(), REQUEST_CODE_PERMS)
+        } else {
+            kickExtensionConnect(forceReconnect = false)
         }
         updatePermBanner()
     }
@@ -197,6 +230,9 @@ class SettingsActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         updatePermBanner()
+        if (hasAllPermissions()) {
+            kickExtensionConnect(forceReconnect = true)
+        }
     }
 
     private fun updatePermBanner() {

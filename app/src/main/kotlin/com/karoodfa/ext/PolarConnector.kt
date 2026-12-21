@@ -37,6 +37,13 @@ class PolarConnector(
     @Volatile private var scanDisposable: Disposable? = null
     @Volatile var connectedDeviceId: String? = null
     @Volatile var isConnected: Boolean = false
+    @Volatile var isScanning: Boolean = false
+        private set
+    @Volatile var isConnecting: Boolean = false
+        private set
+    @Volatile private var targetDeviceId: String? = null
+    @Volatile private var lastAttemptMs: Long = 0L
+    @Volatile private var scanFailed: Boolean = false
     @Volatile var pairingPending: Boolean = false
     @Volatile var lastStatus: String = "Ready"
     @Volatile var h10Battery: Int = -1
@@ -54,6 +61,8 @@ class PolarConnector(
     var onConnected: (() -> Unit)? = null
     var onDisconnected: (() -> Unit)? = null
     var onBatteryUpdate: ((Int) -> Unit)? = null
+
+    fun needsReconnect(): Boolean = !isConnected && !isScanning && !isConnecting && scanFailed
 
     private fun btStateName(st: Int): String = when (st) {
         BluetoothAdapter.STATE_OFF -> "OFF(10)"
@@ -132,13 +141,29 @@ class PolarConnector(
     }
 
     fun connect(preferredDeviceId: String? = null) {
-        DiagLogger.i("Polar", "connect() requested preferredDeviceId='${preferredDeviceId.orEmpty()}'")
+        val cleanId = preferredDeviceId?.trim()?.uppercase().orEmpty()
+        targetDeviceId = cleanId.ifEmpty { null }
+
+        if (!SettingsActivity.hasBlePermissions(appCtx)) {
+            isScanning = false
+            isConnecting = false
+            scanFailed = true
+            lastStatus = "Waiting for Bluetooth permission..."
+            return
+        }
+
+        lastAttemptMs = System.currentTimeMillis()
+        scanFailed = false
+        DiagLogger.i("Polar", "connect() requested preferredDeviceId='$cleanId'")
+
         api.setApiCallback(object : PolarBleApiCallback() {
             override fun blePowerStateChanged(powered: Boolean) {
                 DiagLogger.w("Polar", "blePowerStateChanged powered=$powered")
             }
 
             override fun deviceConnecting(polarDeviceInfo: PolarDeviceInfo) {
+                isConnecting = true
+                isScanning = false
                 lastStatus = "Connecting to ${polarDeviceInfo.deviceId}..."
                 DiagLogger.i("Polar", "deviceConnecting id=${polarDeviceInfo.deviceId} addr=${polarDeviceInfo.address} rssi=${polarDeviceInfo.rssi}")
             }
@@ -146,6 +171,9 @@ class PolarConnector(
             override fun deviceConnected(polarDeviceInfo: PolarDeviceInfo) {
                 connectedDeviceId = polarDeviceInfo.deviceId
                 isConnected = true
+                isConnecting = false
+                isScanning = false
+                scanFailed = false
                 streamActive = false
                 connectedSinceMs = System.currentTimeMillis()
                 lastPacketMs = 0L
@@ -160,6 +188,7 @@ class PolarConnector(
             override fun deviceDisconnected(polarDeviceInfo: PolarDeviceInfo) {
                 val gapSec = if (lastPacketMs > 0L) (System.currentTimeMillis() - lastPacketMs) / 1000L else -1L
                 isConnected = false
+                isConnecting = false
                 streamActive = false
                 connectedSinceMs = 0L
                 disposables.clear()
@@ -198,34 +227,60 @@ class PolarConnector(
             }
         })
 
-        val cleanId = preferredDeviceId?.trim()?.uppercase().orEmpty()
+        scanDisposable?.dispose()
+        scanDisposable = null
+
         if (cleanId.isNotEmpty()) {
+            isScanning = false
+            isConnecting = true
             lastStatus = "Connecting directly to Polar $cleanId..."
             DiagLogger.i("Polar", "api.connectToDevice($cleanId)")
             runCatching { api.connectToDevice(cleanId) }
                 .onFailure {
+                    isConnecting = false
+                    scanFailed = true
                     lastStatus = "Connection error: ${it.message}"
                     DiagLogger.e("Polar", "connectToDevice($cleanId) exception: ${it.javaClass.simpleName}: ${it.message}")
                 }
         } else {
+            isScanning = true
+            isConnecting = false
+            connectedDeviceId = null
             lastStatus = "Scanning for Polar H10/H9..."
             DiagLogger.i("Polar", "api.searchForDevice() started")
-            scanDisposable?.dispose()
             scanDisposable = api.searchForDevice().subscribe(
                 { info ->
                     val isSupportedPolar = info.name.contains("H10", ignoreCase = true) || info.name.contains("H9", ignoreCase = true)
                     if (isSupportedPolar && connectedDeviceId == null) {
                         connectedDeviceId = info.deviceId
+                        isScanning = false
+                        isConnecting = true
                         scanDisposable?.dispose()
                         scanDisposable = null
                         lastStatus = "Found: ${info.deviceId} - connecting..."
                         DiagLogger.i("Polar", "searchForDevice found Polar id=${info.deviceId} rssi=${info.rssi} (scan stopped)")
-                        api.connectToDevice(info.deviceId)
+                        runCatching { api.connectToDevice(info.deviceId) }
+                            .onFailure { e ->
+                                isConnecting = false
+                                scanFailed = true
+                                lastStatus = "Connection error: ${e.message}"
+                                DiagLogger.e("Polar", "connectToDevice(${info.deviceId}) error: ${e.javaClass.simpleName}: ${e.message}")
+                            }
                     }
                 },
                 { e ->
+                    isScanning = false
+                    isConnecting = false
+                    scanFailed = true
                     lastStatus = "Scan error: ${e.message}"
                     DiagLogger.e("Polar", "searchForDevice error: ${e.javaClass.simpleName}: ${e.message}")
+                },
+                {
+                    if (!isConnected && !isConnecting) {
+                        isScanning = false
+                        scanFailed = true
+                        lastStatus = "No Polar H10/H9 found yet - retrying..."
+                    }
                 }
             )
             scanDisposable?.let { disposables.add(it) }
@@ -268,7 +323,15 @@ class PolarConnector(
     fun checkWatchdog() {
         val now = System.currentTimeMillis()
         val devId = connectedDeviceId
-        if (!isConnected) return
+        if (!isConnected) {
+            if (scanFailed && !isScanning && !isConnecting && (now - lastAttemptMs) >= 10_000L) {
+                if (SettingsActivity.hasBlePermissions(appCtx)) {
+                    DiagLogger.i("Polar", "Watchdog: auto-retrying BLE scan/connect")
+                    connect(targetDeviceId)
+                }
+            }
+            return
+        }
 
         val lastPkt = lastPacketMs
         if (lastPkt > 0L) {
@@ -324,6 +387,9 @@ class PolarConnector(
         DiagLogger.i("Polar", "disconnect() called (connectedDeviceId=$connectedDeviceId isConnected=$isConnected lastHr=$lastHr)")
         scanDisposable?.dispose()
         scanDisposable = null
+        isScanning = false
+        isConnecting = false
+        scanFailed = false
         disposables.clear()
         runCatching { appCtx.unregisterReceiver(btReceiver) }
         connectedDeviceId?.let { runCatching { api.disconnectFromDevice(it) } }
