@@ -64,8 +64,13 @@ class SettingsActivity : Activity() {
             setPadding(32, 24, 32, 32)
         }
 
+        val appVer = runCatching {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME
+
         val header = TextView(this).apply {
-            text = "Karoo DFA a1 v${BuildConfig.VERSION_NAME}"
+            text = "Karoo DFA a1 v$appVer"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -176,8 +181,19 @@ class SettingsActivity : Activity() {
                 val ext = KarooDfaExtension.instance
                 val polar = ext?.polar
                 val hrv = ext?.hrv
-                val a1 = if (hrv != null && !hrv.dfaAlpha1.isNaN()) String.format(Locale.US, "%.2f", hrv.dfaAlpha1) else "--"
-                val rf = if (hrv != null && !hrv.respirationRate.isNaN()) String.format(Locale.US, "%.0f /min", hrv.respirationRate) else "--"
+                val connectedFresh = polar?.isConnected == true && hrv?.hasRecentBeats() == true
+                val a1 = when {
+                    hrv == null -> "--"
+                    !hrv.dfaAlpha1.isNaN() -> String.format(Locale.US, "%.2f%s", hrv.dfaAlpha1, if (hrv.dfaLowQuality) "!" else "")
+                    connectedFresh && hrv.dfaWarmupRemainingSec() > 0 -> "warmup ${hrv.dfaWarmupRemainingSec()}s"
+                    else -> "--"
+                }
+                val rf = when {
+                    hrv == null -> "--"
+                    !hrv.respirationRate.isNaN() -> String.format(Locale.US, "%.0f%s /min", hrv.respirationRate, if (hrv.respirationLowQuality) "!" else "")
+                    connectedFresh && hrv.respWarmupRemainingSec() > 0 -> "warmup ${hrv.respWarmupRemainingSec()}s"
+                    else -> "--"
+                }
                 val art = if (hrv != null) String.format(Locale.US, "%.1f %%", hrv.artifactPct) else "--"
                 val rmssd = if (hrv != null && hrv.rmssd > 0) String.format(Locale.US, "%.0f ms", hrv.rmssd) else "--"
                 val hr = polar?.lastHr ?: 0

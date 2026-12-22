@@ -270,7 +270,9 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
 
         val job = serviceScope.launch {
             var dfaSum = 0.0; var dfaCnt = 0
+            var dfaAllSum = 0.0; var dfaAllCnt = 0
             var respSum = 0.0; var respCnt = 0
+            var respAllSum = 0.0; var respAllCnt = 0
             var artSum = 0.0; var artCnt = 0
             var rmssdSum = 0.0; var rmssdCnt = 0
             var ticksSinceSessionCommit = 0
@@ -282,8 +284,10 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
 
             fun buildSessionFields(): List<FieldValue> {
                 val out = ArrayList<FieldValue>(4)
-                if (dfaCnt > 0) out.add(FieldValue(fitSessionDfaField, ((dfaSum / dfaCnt) * 1000.0).roundToInt() / 1000.0))
-                if (respCnt > 0) out.add(FieldValue(fitSessionRespField, ((respSum / respCnt) * 10.0).roundToInt() / 10.0))
+                val effDfaAvg = if (dfaCnt > 0) (dfaSum / dfaCnt) else if (dfaAllCnt > 0) (dfaAllSum / dfaAllCnt) else Double.NaN
+                val effRespAvg = if (respCnt > 0) (respSum / respCnt) else if (respAllCnt > 0) (respAllSum / respAllCnt) else Double.NaN
+                if (!effDfaAvg.isNaN()) out.add(FieldValue(fitSessionDfaField, (effDfaAvg * 1000.0).roundToInt() / 1000.0))
+                if (!effRespAvg.isNaN()) out.add(FieldValue(fitSessionRespField, (effRespAvg * 10.0).roundToInt() / 10.0))
                 if (artCnt > 0) out.add(FieldValue(fitSessionArtifactField, ((artSum / artCnt) * 10.0).roundToInt() / 10.0))
                 if (rmssdCnt > 0) out.add(FieldValue(fitSessionRmssdField, ((rmssdSum / rmssdCnt) * 10.0).roundToInt() / 10.0))
                 return out
@@ -300,7 +304,9 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
                             }
                             DiagLogger.i("FIT", "Ride ended -> Idle (fitRecordsWritten=$fitRecordsWritten dfaSamples=$dfaCnt)")
                             dfaSum = 0.0; dfaCnt = 0
+                            dfaAllSum = 0.0; dfaAllCnt = 0
                             respSum = 0.0; respCnt = 0
+                            respAllSum = 0.0; respAllCnt = 0
                             artSum = 0.0; artCnt = 0
                             rmssdSum = 0.0; rmssdCnt = 0
                             recActiveTicks = 0
@@ -338,11 +344,17 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
 
                             if (!a1.isNaN() && a1 in 0.10..2.50 && art <= 10.0) {
                                 recFields.add(FieldValue(fitDfaField, (a1 * 1000.0).roundToInt() / 1000.0))
-                                dfaSum += a1; dfaCnt++
+                                dfaAllSum += a1; dfaAllCnt++
+                                if (!hrv.dfaLowQuality) {
+                                    dfaSum += a1; dfaCnt++
+                                }
                             }
-                            if (!rf.isNaN() && rf in 6.0..80.0) {
+                            if (!rf.isNaN() && rf in 6.0..80.0 && art <= 10.0) {
                                 recFields.add(FieldValue(fitRespField, (rf * 10.0).roundToInt() / 10.0))
-                                respSum += rf; respCnt++
+                                respAllSum += rf; respAllCnt++
+                                if (!hrv.respirationLowQuality) {
+                                    respSum += rf; respCnt++
+                                }
                             }
                             if (beats >= 10 && art in 0.0..100.0) {
                                 recFields.add(FieldValue(fitArtifactField, (art * 10.0).roundToInt() / 10.0))
@@ -527,10 +539,11 @@ class DfaAlpha1DataType(private val ext: KarooDfaExtension) : DataTypeImpl(ext.e
                 val hrv = ext.hrv
                 val connected = ext.polar?.isConnected == true
                 val stale = hrv.lastBeatMs > 0L && !hrv.hasRecentBeats(15_000L)
+                val warmup = hrv.dfaWarmupRemainingSec()
                 val text = when {
                     !connected || stale -> "--"
-                    hrv.dfaAlpha1.isNaN() -> "${hrv.dfaWarmupRemainingSec()}s"
-                    hrv.artifactPct > 5.0 -> String.format(Locale.US, "%.2f!", hrv.dfaAlpha1)
+                    hrv.dfaAlpha1.isNaN() -> if (warmup > 0) "${warmup}s" else "--"
+                    hrv.dfaLowQuality || hrv.artifactPct > 5.0 -> String.format(Locale.US, "%.2f!", hrv.dfaAlpha1)
                     else -> String.format(Locale.US, "%.2f", hrv.dfaAlpha1)
                 }
                 if (text != lastText) {
@@ -574,9 +587,11 @@ class RespirationDataType(private val ext: KarooDfaExtension) : DataTypeImpl(ext
                 val connected = ext.polar?.isConnected == true
                 val stale = hrv.lastBeatMs > 0L && !hrv.hasRecentBeats(15_000L)
                 val rf = hrv.respirationRate
+                val warmup = hrv.respWarmupRemainingSec()
                 val text = when {
                     !connected || stale -> "--"
-                    rf.isNaN() -> "${hrv.respWarmupRemainingSec()}s"
+                    rf.isNaN() -> if (warmup > 0) "${warmup}s" else "--"
+                    hrv.respirationLowQuality || hrv.artifactPct > 5.0 -> String.format(Locale.US, "%.0f!", rf)
                     else -> String.format(Locale.US, "%.0f", rf)
                 }
                 if (text != lastText) {
@@ -619,9 +634,11 @@ class HrvSummaryDataType(private val ext: KarooDfaExtension) : DataTypeImpl(ext.
                 val hrv = ext.hrv
                 val connected = ext.polar?.isConnected == true
                 val stale = hrv.lastBeatMs > 0L && !hrv.hasRecentBeats(15_000L)
+                val warmup = hrv.dfaWarmupRemainingSec()
                 val text = when {
                     !connected || stale -> "Polar --"
-                    hrv.dfaAlpha1.isNaN() -> "${hrv.dfaWarmupRemainingSec()}s (${hrv.validBeatCount})"
+                    hrv.dfaAlpha1.isNaN() -> if (warmup > 0) "${warmup}s (${hrv.validBeatCount})" else String.format(Locale.US, "-- | %.0f%%", hrv.artifactPct)
+                    hrv.dfaLowQuality || hrv.artifactPct > 5.0 -> String.format(Locale.US, "%.2f! | %.0f%%", hrv.dfaAlpha1, hrv.artifactPct)
                     else -> String.format(Locale.US, "%.2f | %.0f%%", hrv.dfaAlpha1, hrv.artifactPct)
                 }
                 if (text != lastText) {
