@@ -116,7 +116,13 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
 
     companion object {
         private const val POLAR_HR_DEVICE_UID = "karoo-dfa-polar"
+        private const val FIT_UINT32: Short = 134
         private const val FIT_FLOAT32: Short = 136
+        internal fun packRrPairU32(rr1Ms: Int, rr2Ms: Int = 0): Long {
+            val lo = (rr1Ms.coerceIn(0, 65_534).toLong()) and 0xFFFFL
+            val hi = (rr2Ms.coerceIn(0, 65_534).toLong()) and 0xFFFFL
+            return lo or (hi shl 16)
+        }
         var instance: KarooDfaExtension? = null
     }
 
@@ -144,6 +150,9 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
     private val fitSessionRespField = DeveloperField(5.toShort(), FIT_FLOAT32, "avg_respiration_rate", "brpm")
     private val fitSessionArtifactField = DeveloperField(6.toShort(), FIT_FLOAT32, "avg_hrv_artifacts", "%")
     private val fitSessionRmssdField = DeveloperField(7.toShort(), FIT_FLOAT32, "avg_hrv_rmssd", "ms")
+
+    private val fitRrPack0Field = DeveloperField(8.toShort(), FIT_UINT32, "rr_pack_0", "ms_packed")
+    private val fitRrPack1Field = DeveloperField(9.toShort(), FIT_UINT32, "rr_pack_1", "ms_packed")
 
     override val types by lazy {
         listOf(
@@ -296,6 +305,7 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
             while (isActive) {
                 when (localRideState) {
                     is RideState.Idle -> {
+                        hrv.clearPendingFitRrs()
                         if (!wasIdle) {
                             val finalSummary = buildSessionFields()
                             if (finalSummary.isNotEmpty()) {
@@ -318,6 +328,7 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
                         }
                     }
                     is RideState.Paused -> {
+                        hrv.clearPendingFitRrs()
                         if (!pausedSummarySent) {
                             val summary = buildSessionFields()
                             if (summary.isNotEmpty()) {
@@ -335,24 +346,42 @@ class KarooDfaExtension : KarooExtension("karoo_dfa", BuildConfig.VERSION_NAME) 
                         var wroteThisTick = false
 
                         if (connected && fresh) {
-                            val recFields = ArrayList<FieldValue>(4)
+                            val recFields = ArrayList<FieldValue>(6)
                             val a1 = hrv.dfaAlpha1
                             val rf = hrv.respirationRate
                             val art = hrv.artifactPct
                             val rm = hrv.rmssd
                             val beats = hrv.validBeatCount
 
-                            if (!a1.isNaN() && a1 in 0.10..2.50 && art <= 10.0) {
+                            val rawBatch = hrv.drainPendingFitRrs(4)
+                            if (rawBatch.isNotEmpty()) {
+                                val r0 = rawBatch[0]
+                                val r1 = if (rawBatch.size >= 2) rawBatch[1] else 0
+                                val p0 = packRrPairU32(r0, r1)
+                                if (p0 > 0L) {
+                                    recFields.add(FieldValue(fitRrPack0Field, p0.toDouble()))
+                                }
+                                if (rawBatch.size >= 3) {
+                                    val r2 = rawBatch[2]
+                                    val r3 = if (rawBatch.size >= 4) rawBatch[3] else 0
+                                    val p1 = packRrPairU32(r2, r3)
+                                    if (p1 > 0L) {
+                                        recFields.add(FieldValue(fitRrPack1Field, p1.toDouble()))
+                                    }
+                                }
+                            }
+
+                            if (!a1.isNaN() && a1 in 0.10..2.50 && art <= 15.0) {
                                 recFields.add(FieldValue(fitDfaField, (a1 * 1000.0).roundToInt() / 1000.0))
                                 dfaAllSum += a1; dfaAllCnt++
-                                if (!hrv.dfaLowQuality) {
+                                if (art <= 5.0) {
                                     dfaSum += a1; dfaCnt++
                                 }
                             }
-                            if (!rf.isNaN() && rf in 6.0..80.0 && art <= 10.0) {
+                            if (!rf.isNaN() && rf in 9.0..70.0 && art <= 15.0) {
                                 recFields.add(FieldValue(fitRespField, (rf * 10.0).roundToInt() / 10.0))
                                 respAllSum += rf; respAllCnt++
-                                if (!hrv.respirationLowQuality) {
+                                if (art <= 5.0) {
                                     respSum += rf; respCnt++
                                 }
                             }

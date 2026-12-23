@@ -11,8 +11,8 @@ android {
         applicationId = "com.karoodfa.ext"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.1.0"
     }
 
     signingConfigs {
@@ -46,6 +46,10 @@ android {
     buildFeatures {
         buildConfig = true
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -56,4 +60,5 @@ dependencies {
     implementation("com.github.polarofficial:polar-ble-sdk:5.5.0")
     implementation("io.reactivex.rxjava3:rxjava:3.1.8")
     implementation("io.reactivex.rxjava3:rxandroid:3.0.2")
+    testImplementation("junit:junit:4.13.2")
 }

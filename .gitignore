@@ -10,3 +10,5 @@ keystore.properties
 *.apk
 *.log
 ble_log.txt
+
+backups/
