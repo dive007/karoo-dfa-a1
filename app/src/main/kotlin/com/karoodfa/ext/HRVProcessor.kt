@@ -28,7 +28,12 @@ class HRVProcessor(
         val shortTransient20s: Boolean,
     )
     private data class DfaEval(val alpha1: Double, val rSquared: Double)
-    private data class RespEval(val rateBrpm: Double, val snr: Double, val peakFreqHz: Double)
+    private data class RespEval(
+        val rateBrpm: Double,
+        val snr: Double,
+        val peakFreqHz: Double,
+        val hrSurgeBpm: Double = 0.0,
+    )
     private data class Biquad(val b0: Double, val b1: Double, val b2: Double, val a1: Double, val a2: Double)
 
     private val lock = Any()
@@ -43,6 +48,9 @@ class HRVProcessor(
     private var lastHighArtLogMs: Long = 0L
     private var respFailStreak: Int = 0
     private var prevRespFreqHz: Double = Double.NaN
+    private var prevRespLockMs: Long = 0L
+    private var respSlewDir: Int = 0
+    private var respSlewStreak: Int = 0
     private var lastArt60 = 0.0
 
     @Volatile var dfaAlpha1: Double = Double.NaN
@@ -67,7 +75,10 @@ class HRVProcessor(
             10, 10, 11, 12, 12, 13, 13, 14, 15, 15
         )
         private const val MAX_PENDING_FIT_RRS = 32
-        private const val RESP_MIN_SNR = 2.4
+        private const val RESP_SNR_BASE = 2.20
+        private const val RESP_SNR_NEAR = 1.70
+        private const val RESP_ANCHOR_MEM_MS = 180_000L
+        private const val DFA_ADAPT_THRESH = 1.05
     }
 
     fun hasRecentBeats(maxAgeMs: Long = 15_000L): Boolean {
@@ -194,7 +205,13 @@ class HRVProcessor(
             } else {
                 val wasNan = dfaAlpha1.isNaN()
                 val stat = detrendSmoothnessPriors(corr, lambda = 500.0)
-                val dfaEv = computeDfaAlpha1Log30(stat)
+                var dfaEv = computeDfaAlpha1Log30(stat)
+                if (!dfaEv.alpha1.isNaN() && dfaEv.alpha1 > DFA_ADAPT_THRESH) {
+                    val adEv = computeAdaptiveRampDfaLog30(corr, dfaEv)
+                    if (!adEv.alpha1.isNaN()) {
+                        dfaEv = adEv
+                    }
+                }
                 if (!dfaEv.alpha1.isNaN()) {
                     val clampedRaw = dfaEv.alpha1.coerceIn(0.10, 2.50)
                     val smoothed = pushDfaSmoothingLocked(clampedRaw)
@@ -216,31 +233,112 @@ class HRVProcessor(
         }
 
         if (windowFillSec >= 45 && corr.size >= 45) {
+            val nowBeatMs = beats.last().tMs
+            if (!prevRespFreqHz.isNaN() && prevRespLockMs > 0L && (nowBeatMs - prevRespLockMs) > RESP_ANCHOR_MEM_MS) {
+                prevRespFreqHz = Double.NaN
+                prevRespLockMs = 0L
+            }
             if (artifactPct > 15.0) {
-                respFailStreak = 6
+                respFailStreak = max(respFailStreak + 1, 9)
                 respirationRate = Double.NaN
                 respirationLowQuality = true
-                prevRespFreqHz = Double.NaN
+                respSlewDir = 0
+                respSlewStreak = 0
             } else {
-                val resp = computeRespirationWelch60s(beats, cleaned.rawArtifactFlags, corr)
+                val hasAnchor = !prevRespFreqHz.isNaN() && prevRespLockMs > 0L &&
+                    nowBeatMs >= prevRespLockMs && (nowBeatMs - prevRespLockMs) <= RESP_ANCHOR_MEM_MS
+                val anchorHz = if (hasAnchor) prevRespFreqHz else Double.NaN
+                val dtSec = if (hasAnchor) (nowBeatMs - prevRespLockMs) / 1000.0 else Double.POSITIVE_INFINITY
+                val prevFail = respFailStreak
+
+                val resp = computeRespirationWelch60s(
+                    rawBeats = beats,
+                    rawArtFlags = cleaned.rawArtifactFlags,
+                    corrRrs = corr,
+                    anchorHz = anchorHz,
+                    failStreak = prevFail,
+                )
                 if (!resp.rateBrpm.isNaN()) {
                     respFailStreak = 0
-                    prevRespFreqHz = resp.peakFreqHz
+                    val rBrpm = resp.rateBrpm
+                    val rHz = resp.peakFreqHz
+                    var leadStage = 0
+
                     respirationRate = if (respirationRate.isNaN()) {
-                        resp.rateBrpm
+                        respSlewDir = 0
+                        respSlewStreak = 0
+                        if (hasAnchor) {
+                            val anchorBrpm = anchorHz * 60.0
+                            val relockLim = min(15.0, 6.0 + 0.20 * dtSec)
+                            rBrpm.coerceIn(anchorBrpm - relockLim, anchorBrpm + relockLim)
+                        } else {
+                            rBrpm
+                        }
+                    } else if (prevFail > 0 && dtSec > 7.5) {
+                        respSlewDir = 0
+                        respSlewStreak = 0
+                        val curr = respirationRate
+                        val downBlocked = (rBrpm < curr) && (resp.hrSurgeBpm > 3.5)
+                        val relockLim = if (downBlocked) 5.0 else min(15.0, 6.0 + 0.20 * dtSec)
+                        val alpha = if (downBlocked) 0.40 else 0.50
+                        val clamped = rBrpm.coerceIn(curr - relockLim, curr + relockLim)
+                        alpha * clamped + (1.0 - alpha) * curr
                     } else {
-                        val clamped = resp.rateBrpm.coerceIn(respirationRate - 5.0, respirationRate + 5.0)
-                        0.40 * clamped + 0.60 * respirationRate
+                        val curr = respirationRate
+                        val diff = rBrpm - curr
+                        if (abs(diff) > 5.5) {
+                            val dir = if (diff > 0.0) 1 else -1
+                            if (dir == respSlewDir) {
+                                respSlewStreak++
+                            } else {
+                                respSlewDir = dir
+                                respSlewStreak = 1
+                            }
+                        } else {
+                            respSlewDir = 0
+                            respSlewStreak = 0
+                        }
+                        val downBlocked = (diff < 0.0) && (resp.hrSurgeBpm > 3.5)
+                        val effStreak = if (downBlocked) min(1, respSlewStreak) else respSlewStreak
+                        val maxStep: Double
+                        val alpha: Double
+                        when {
+                            effStreak >= 3 || (effStreak == 2 && resp.snr >= 5.0) -> {
+                                maxStep = 15.0
+                                alpha = 0.65
+                                leadStage = 3
+                            }
+                            effStreak == 2 -> {
+                                maxStep = 9.5
+                                alpha = 0.52
+                                leadStage = 2
+                            }
+                            else -> {
+                                maxStep = 5.0
+                                alpha = 0.40
+                                leadStage = 1
+                            }
+                        }
+                        val clamped = rBrpm.coerceIn(curr - maxStep, curr + maxStep)
+                        alpha * clamped + (1.0 - alpha) * curr
+                    }
+
+                    prevRespLockMs = nowBeatMs
+                    prevRespFreqHz = if (leadStage >= 2) {
+                        0.5 * (respirationRate / 60.0) + 0.5 * rHz
+                    } else {
+                        respirationRate / 60.0
                     }
                     respirationLowQuality = (lastArt60 > 8.0)
                 } else {
                     respFailStreak++
-                    if (respFailStreak >= 3) {
+                    respSlewDir = 0
+                    respSlewStreak = 0
+                    if (respFailStreak >= 4) {
                         respirationLowQuality = true
                     }
-                    if (respFailStreak >= 6) {
+                    if (respFailStreak >= 9) {
                         respirationRate = Double.NaN
-                        prevRespFreqHz = Double.NaN
                     }
                 }
             }
@@ -502,7 +600,124 @@ class HRVProcessor(
         return DoubleArray(n) { i -> (b[i] - trend[i]) - statMean }
     }
 
-    private fun computeDfaAlpha1Log30(stat: DoubleArray): DfaEval {
+    private fun detrendSmoothnessPriorsWeighted(rrs: DoubleArray, weights: DoubleArray): DoubleArray {
+        val n = rrs.size
+        if (n < 10 || weights.size < n - 2) return DoubleArray(0)
+        var sum = 0.0
+        for (v in rrs) sum += v
+        val mean = sum / n
+        val b = DoubleArray(n) { i -> rrs[i] - mean }
+
+        val d = DoubleArray(n)
+        val l1 = DoubleArray(n)
+        val l2 = DoubleArray(n)
+
+        for (i in 0 until n) {
+            var a0 = 1.0
+            if (i <= n - 3) a0 += weights[i]
+            if (i in 1..(n - 2)) a0 += 4.0 * weights[i - 1]
+            if (i >= 2) a0 += weights[i - 2]
+
+            var a1 = 0.0
+            if (i in 1..(n - 2)) a1 -= 2.0 * weights[i - 1]
+            if (i >= 2) a1 -= 2.0 * weights[i - 2]
+
+            val a2 = if (i >= 2) weights[i - 2] else 0.0
+
+            val v2 = if (i >= 2) a2 / d[i - 2] else 0.0
+            val v1 = if (i >= 1) (a1 - a2 * l1[i - 1]) / d[i - 1] else 0.0
+            val p1 = if (i >= 1) v1 * v1 * d[i - 1] else 0.0
+            val p2 = if (i >= 2) v2 * v2 * d[i - 2] else 0.0
+            val di = a0 - p1 - p2
+            if (di <= 1e-12) return b
+
+            l1[i] = v1
+            l2[i] = v2
+            d[i] = di
+        }
+
+        val u = DoubleArray(n)
+        for (i in 0 until n) {
+            var s = b[i]
+            if (i >= 1) s -= l1[i] * u[i - 1]
+            if (i >= 2) s -= l2[i] * u[i - 2]
+            u[i] = s
+        }
+
+        val trend = DoubleArray(n)
+        for (i in n - 1 downTo 0) {
+            var s = u[i] / d[i]
+            if (i + 1 < n) s -= l1[i + 1] * trend[i + 1]
+            if (i + 2 < n) s -= l2[i + 2] * trend[i + 2]
+            trend[i] = s
+        }
+
+        var sumStat = 0.0
+        for (i in 0 until n) sumStat += (b[i] - trend[i])
+        val statMean = sumStat / n
+        return DoubleArray(n) { i -> (b[i] - trend[i]) - statMean }
+    }
+
+    private fun computeAdaptiveRampDfaLog30(corrRrs: DoubleArray, baseEv: DfaEval): DfaEval {
+        val n = corrRrs.size
+        if (n < 60) return baseEv
+
+        val hrRaw = DoubleArray(n) { i -> 60_000.0 / corrRrs[i].coerceAtLeast(200.0) }
+        val hrMed = DoubleArray(n)
+        val medScratch = DoubleArray(13)
+        for (i in 0 until n) {
+            val lo = max(0, i - 6)
+            val hi = min(n - 1, i + 6)
+            var cnt = 0
+            for (j in lo..hi) {
+                medScratch[cnt++] = hrRaw[j]
+            }
+            hrMed[i] = medianInPlace(medScratch, cnt)
+        }
+
+        val rawEx = DoubleArray(n)
+        var anyEx = false
+        for (i in 0 until n) {
+            val hrLo = hrMed[max(0, i - 9)]
+            val hrMid = hrMed[i]
+            val hrHi = hrMed[min(n - 1, i + 9)]
+            val dSlope = abs(hrHi - hrLo)
+            val dKink = 1.35 * abs(hrHi - 2.0 * hrMid + hrLo)
+            val exVal = max(0.0, max(dSlope, dKink) - 8.5)
+            rawEx[i] = exVal
+            if (exVal > 0.0) anyEx = true
+        }
+        if (!anyEx) return baseEv
+
+        val dilEx = DoubleArray(n)
+        for (j in 0 until n) {
+            val v = rawEx[j]
+            if (v > 0.0) {
+                val kLo = max(0, j - 7)
+                val kHi = min(n - 1, j + 9)
+                for (k in kLo..kHi) {
+                    if (v > dilEx[k]) dilEx[k] = v
+                }
+            }
+        }
+
+        val weights = DoubleArray(n - 2)
+        for (r in 0 until (n - 2)) {
+            val e = dilEx[r + 1]
+            val lamK = max(8.0, 500.0 / (1.0 + 1.8 * e * e))
+            weights[r] = lamK * lamK
+        }
+
+        val statAd = detrendSmoothnessPriorsWeighted(corrRrs, weights)
+        val adEv = computeDfaAlpha1Log30(statAd, winsorMult = 3.8)
+        if (adEv.alpha1.isNaN()) return baseEv
+
+        val a1Final = max(DFA_ADAPT_THRESH, min(baseEv.alpha1, adEv.alpha1))
+        val r2Final = max(baseEv.rSquared, adEv.rSquared)
+        return DfaEval(a1Final, r2Final)
+    }
+
+    private fun computeDfaAlpha1Log30(stat: DoubleArray, winsorMult: Double = 0.0): DfaEval {
         val nTotal = stat.size
         if (nTotal < 60) return DfaEval(Double.NaN, Double.NaN)
 
@@ -514,6 +729,7 @@ class HRVProcessor(
         }
 
         val cachedLogF = DoubleArray(17) { Double.NaN }
+        val boxErrBuf = if (winsorMult > 0.0) DoubleArray(2 * (nTotal / 3) + 2) else DoubleArray(0)
         for (box in 3..15) {
             val numBoxes = nTotal / box
             if (numBoxes < 4) continue
@@ -522,13 +738,30 @@ class HRVProcessor(
             var sqErrSum = 0.0
             var points = 0
 
-            for (b in 0 until numBoxes) {
-                sqErrSum += blockDetrendSqErr(y, b * box, box, tMean, stt)
-                points += box
-            }
-            for (b in 0 until numBoxes) {
-                sqErrSum += blockDetrendSqErr(y, nTotal - (b + 1) * box, box, tMean, stt)
-                points += box
+            if (winsorMult <= 0.0) {
+                for (b in 0 until numBoxes) {
+                    sqErrSum += blockDetrendSqErr(y, b * box, box, tMean, stt)
+                    points += box
+                }
+                for (b in 0 until numBoxes) {
+                    sqErrSum += blockDetrendSqErr(y, nTotal - (b + 1) * box, box, tMean, stt)
+                    points += box
+                }
+            } else {
+                var cnt = 0
+                for (b in 0 until numBoxes) {
+                    boxErrBuf[cnt++] = blockDetrendSqErr(y, b * box, box, tMean, stt)
+                }
+                for (b in 0 until numBoxes) {
+                    boxErrBuf[cnt++] = blockDetrendSqErr(y, nTotal - (b + 1) * box, box, tMean, stt)
+                }
+                val tmpSort = boxErrBuf.copyOf(cnt)
+                val medErr = medianInPlace(tmpSort, cnt).coerceAtLeast(1e-12)
+                val capErr = (winsorMult * winsorMult) * medErr
+                for (idx in 0 until cnt) {
+                    sqErrSum += min(boxErrBuf[idx], capErr)
+                    points += box
+                }
             }
             if (points > 0 && sqErrSum > 1e-12) {
                 cachedLogF[box] = ln(sqrt(sqErrSum / points))
@@ -589,9 +822,11 @@ class HRVProcessor(
         rawBeats: List<RawBeat>,
         rawArtFlags: BooleanArray,
         corrRrs: DoubleArray,
+        anchorHz: Double,
+        failStreak: Int,
     ): RespEval {
         val nCorr = corrRrs.size
-        if (nCorr < 45) return RespEval(Double.NaN, 0.0, Double.NaN)
+        if (nCorr < 45) return RespEval(Double.NaN, 0.0, Double.NaN, 0.0)
 
         val tCorr = DoubleArray(nCorr)
         var accSec = 0.0
@@ -602,7 +837,7 @@ class HRVProcessor(
         val tEnd = tCorr[nCorr - 1]
         val tCut = (tEnd - 60.0).coerceAtLeast(tCorr[0])
         val span = tEnd - tCut
-        if (span < 35.0) return RespEval(Double.NaN, 0.0, Double.NaN)
+        if (span < 35.0) return RespEval(Double.NaN, 0.0, Double.NaN, 0.0)
 
         // Check artifact ratio & gaps in the last 60 seconds on raw beats
         val nowRawEnd = rawBeats.last().tMs
@@ -626,33 +861,52 @@ class HRVProcessor(
             }
         }
         if (rawWinTot < 30 || run { lastArt60 = rawWinArt * 100.0 / rawWinTot; lastArt60 > 15.0 } || maxGapMs > 6_000L) {
-            return RespEval(Double.NaN, 0.0, Double.NaN)
+            return RespEval(Double.NaN, 0.0, Double.NaN, 0.0)
         }
 
         val fs = 4.0
         val m = (span * fs).toInt().coerceAtMost(240)
-        if (m < 140) return RespEval(Double.NaN, 0.0, Double.NaN)
+        if (m < 140) return RespEval(Double.NaN, 0.0, Double.NaN, 0.0)
 
         var startIdx = 0
         while (startIdx < nCorr - 2 && tCorr[startIdx + 1] < tCut) startIdx++
 
+        val tCut30 = (tEnd - 30.0).coerceAtLeast(tCut)
         var rrSum60 = 0.0
         var rrCnt60 = 0
+        var rrSum30 = 0.0
+        var rrCnt30 = 0
         for (i in startIdx until nCorr) {
-            rrSum60 += corrRrs[i]
+            val r = corrRrs[i]
+            rrSum60 += r
             rrCnt60++
+            if (tCorr[i] >= tCut30) {
+                rrSum30 += r
+                rrCnt30++
+            }
         }
         val meanRr60 = if (rrCnt60 > 0) rrSum60 / rrCnt60 else 500.0
-        val hrBpm = (60_000.0 / meanRr60).coerceIn(40.0, 220.0)
-        val hrHz = hrBpm / 60.0
+        val meanRr30 = if (rrCnt30 >= 8) rrSum30 / rrCnt30 else meanRr60
+        val hr60 = (60_000.0 / meanRr60).coerceIn(40.0, 220.0)
+        val hr30 = (60_000.0 / meanRr30).coerceIn(40.0, 220.0)
+        val hrSurgeBpm = hr30 - hr60
+        val hrHz = hr30 / 60.0
 
         val fLow = when {
-            hrBpm >= 105.0 -> 0.20
-            hrBpm <= 80.0 -> 0.11
-            else -> 0.11 + ((hrBpm - 80.0) / 25.0) * 0.09
+            hr30 <= 80.0 -> 0.11
+            hr30 < 105.0 -> 0.11 + ((hr30 - 80.0) / 25.0) * 0.09
+            hr30 <= 152.0 -> 0.20
+            hr30 < 180.0 -> 0.20 + ((hr30 - 152.0) / 28.0) * 0.18
+            else -> 0.38
         }
-        val fHigh = min(1.00, max(0.42, 0.45 * hrHz))
-        if (fHigh < fLow + 0.14) return RespEval(Double.NaN, 0.0, Double.NaN)
+        val fhBrpm = when {
+            hr30 <= 95.0 -> 26.0
+            hr30 <= 152.0 -> 26.0 + ((hr30 - 95.0) / 57.0) * 13.5
+            hr30 < 180.0 -> 39.5 + ((hr30 - 152.0) / 28.0) * 18.5
+            else -> 58.0
+        }
+        val fHigh = max(fLow + 0.15, min(fhBrpm / 60.0, 0.44 * hrHz))
+        if (fHigh < fLow + 0.14) return RespEval(Double.NaN, 0.0, Double.NaN, hrSurgeBpm)
 
         val x = DoubleArray(m)
         var idx = startIdx
@@ -673,7 +927,7 @@ class HRVProcessor(
         var sqBp = 0.0
         for (v in xBp) sqBp += v * v
         val rmsBp = sqrt(sqBp / m)
-        if (rmsBp < 0.12) return RespEval(Double.NaN, 0.0, Double.NaN)
+        if (rmsBp < 0.055) return RespEval(Double.NaN, 0.0, Double.NaN, hrSurgeBpm)
 
         // Welch PSD: 30s subwindows (120 samples), 75% overlap (step 30), Hann window, 512-point FFT
         val nFft = 512
@@ -701,26 +955,44 @@ class HRVProcessor(
             nSeg++
             st += step
         }
-        if (nSeg == 0) return RespEval(Double.NaN, 0.0, Double.NaN)
+        if (nSeg == 0) return RespEval(Double.NaN, 0.0, Double.NaN, hrSurgeBpm)
         for (k in psd.indices) psd[k] /= nSeg
 
         val df = fs / nFft
         val kMin = max(2, (fLow / df).toInt())
         val kMax = min(nFft / 2 - 2, (fHigh / df).toInt())
-        if (kMax - kMin < 14) return RespEval(Double.NaN, 0.0, Double.NaN)
+        if (kMax - kMin < 14) return RespEval(Double.NaN, 0.0, Double.NaN, hrSurgeBpm)
 
-        // Gaussian temporal frequency tracking prior around previous valid frequency (sigma = 0.11 Hz, floor = 0.40)
-        val hasPrior = !prevRespFreqHz.isNaN() && prevRespFreqHz in fLow..fHigh
-        val sigmaHz = 0.11
+        val expBrpm = if (hr30 <= 152.0) {
+            14.0 + 0.22 * (hr30 - 90.0)
+        } else {
+            27.6 + 0.45 * (hr30 - 152.0)
+        }
+        val expHz = (expBrpm / 60.0).coerceIn(fLow, fHigh)
+        val hasAnchor = !anchorHz.isNaN()
+        val priorCenterHz: Double
+        val sigmaHz: Double
+        val floorW: Double
+        if (hasAnchor) {
+            var phz = anchorHz.coerceIn(fLow, fHigh)
+            if (hr30 > 156.0 && phz < expHz) {
+                val wHr = min(0.55, (hr30 - 156.0) / 35.0)
+                phz = (1.0 - wHr) * phz + wHr * expHz
+            }
+            priorCenterHz = phz
+            sigmaHz = if (failStreak >= 3 || hr30 > 158.0) 0.16 else 0.12
+            floorW = if (hr30 > 158.0) 0.34 else 0.25
+        } else {
+            priorCenterHz = expHz
+            sigmaHz = 0.20
+            floorW = 0.55
+        }
+
         val weighted = DoubleArray(psd.size)
         for (k in (kMin - 1)..(kMax + 1)) {
             val fk = k * df
-            val wPrior = if (hasPrior) {
-                val z = (fk - prevRespFreqHz) / sigmaHz
-                0.40 + 0.60 * exp(-0.5 * z * z)
-            } else {
-                1.0
-            }
+            val z = (fk - priorCenterHz) / sigmaHz
+            val wPrior = floorW + (1.0 - floorW) * exp(-0.5 * z * z)
             weighted[k] = psd[k] * wPrior
         }
 
@@ -733,7 +1005,7 @@ class HRVProcessor(
                 bestK = k
             }
         }
-        if (bestK < 0) return RespEval(Double.NaN, 0.0, Double.NaN)
+        if (bestK < 0) return RespEval(Double.NaN, 0.0, Double.NaN, hrSurgeBpm)
 
         val peakFreqRough = bestK * df
         val peakPower = (psd[bestK - 1] + psd[bestK] + psd[bestK + 1]) / 3.0
@@ -746,12 +1018,7 @@ class HRVProcessor(
                 outside[outCnt++] = psd[k]
             }
         }
-        if (outCnt < 6) return RespEval(Double.NaN, 0.0, Double.NaN)
-        val outMed = medianInPlace(outside, outCnt).coerceAtLeast(1e-12)
-        val snr = psd[bestK] / outMed
-        val snrPeak3 = peakPower / outMed
-        val effSnr = max(snr, snrPeak3)
-        if (effSnr < RESP_MIN_SNR) return RespEval(Double.NaN, effSnr, Double.NaN)
+        if (outCnt < 6) return RespEval(Double.NaN, 0.0, Double.NaN, hrSurgeBpm)
 
         var refinedK = bestK.toDouble()
         val pPrev = psd[bestK - 1]
@@ -764,8 +1031,15 @@ class HRVProcessor(
         }
         val refinedHz = (refinedK * df).coerceIn(fLow, fHigh)
         val brpm = refinedHz * 60.0
-        if (brpm !in (if (hrBpm >= 105.0) 11.5 else 6.5)..65.0) return RespEval(Double.NaN, effSnr, Double.NaN)
-        return RespEval(brpm, effSnr, refinedHz)
+
+        val outNoise = percentileInPlace(outside, outCnt, 0.40).coerceAtLeast(1e-12)
+        val effSnr = max(psd[bestK] / outNoise, peakPower / outNoise)
+        val isNear = hasAnchor && (abs(brpm - anchorHz * 60.0) <= 7.0)
+        val minSnr = if (isNear || hr30 >= 162.0) RESP_SNR_NEAR else RESP_SNR_BASE
+        if (effSnr < minSnr) return RespEval(Double.NaN, effSnr, Double.NaN, hrSurgeBpm)
+
+        if (brpm !in 6.5..65.0) return RespEval(Double.NaN, effSnr, Double.NaN, hrSurgeBpm)
+        return RespEval(brpm, effSnr, refinedHz, hrSurgeBpm)
     }
 
     private fun designButterworth4Bandpass(fLow: Double, fHigh: Double, fs: Double): List<Biquad> {
@@ -906,6 +1180,17 @@ class HRVProcessor(
         return if (len % 2 == 1) arr[mid] else 0.5 * (arr[mid - 1] + arr[mid])
     }
 
+    private fun percentileInPlace(arr: DoubleArray, len: Int, q: Double): Double {
+        if (len <= 0) return 0.0
+        arr.sort(0, len)
+        if (len == 1) return arr[0]
+        val pos = (q * (len - 1)).coerceIn(0.0, (len - 1).toDouble())
+        val lo = pos.toInt()
+        val hi = min(len - 1, lo + 1)
+        val frac = pos - lo
+        return arr[lo] + frac * (arr[hi] - arr[lo])
+    }
+
     private fun clearStateLocked(keepPendingFit: Boolean) {
         rawWindow.clear()
         if (!keepPendingFit) {
@@ -916,6 +1201,10 @@ class HRVProcessor(
         lastHighArtLogMs = 0L
         respFailStreak = 0
         prevRespFreqHz = Double.NaN
+        prevRespLockMs = 0L
+        respSlewDir = 0
+        respSlewStreak = 0
+        lastArt60 = 0.0
         firstBeatMs = 0L
         lastBeatMs = 0L
         dfaAlpha1 = Double.NaN
